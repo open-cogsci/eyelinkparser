@@ -25,6 +25,7 @@ import tempfile
 import subprocess
 import itertools
 import logging
+import shutil
 try:
     import fastnumbers
 except ImportError:
@@ -535,11 +536,43 @@ class EyeLinkParser(object):
             from tarfile import TarFile
             tf = TarFile.open(path)
             for ti in tf:
-                tmp_folder = self._temp_path(ti.name)
-                new_path = os.path.join(tmp_folder, ti.name)
+                # Only regular files are extracted, and only into a
+                # fresh temporary folder. Absolute member names and
+                # names containing parent-directory components are
+                # skipped, so a crafted archive cannot write outside
+                # that folder. Streaming the contents with
+                # extractfile() instead of extract() also avoids
+                # creating symlink/hardlink/device members or
+                # archive-controlled permissions, and does not rely
+                # on tarfile extraction filters, which are unavailable
+                # on some supported Python versions.
+                member_name = ti.name.replace('\\', '/')
+                member_parts = [part for part in member_name.split('/')
+                                if part not in ('', '.')]
+                if (not ti.isfile() or not member_parts
+                        or '..' in member_parts
+                        or member_name.startswith('/')
+                        or ':' in member_parts[0]):
+                    logging.warning(
+                        'Skipping unsafe archive member: {}'.format(ti.name))
+                    continue
+                tmp_folder = tempfile.mkdtemp()
+                new_path = os.path.join(tmp_folder, *member_parts)
+                if os.path.commonpath(
+                        [tmp_folder, os.path.abspath(new_path)]) != tmp_folder:
+                    logging.warning(
+                        'Skipping unsafe archive member: {}'.format(ti.name))
+                    continue
                 self._register_temp_file(new_path)
                 logging.info('Extracting {} ...'.format(ti.name))
-                tf.extract(ti.name, tmp_folder)
+                parent_folder = os.path.dirname(new_path)
+                if parent_folder:
+                    os.makedirs(parent_folder, exist_ok=True)
+                source = tf.extractfile(ti)
+                if source is None:
+                    continue
+                with source, open(new_path, 'wb') as target:
+                    shutil.copyfileobj(source, target)
                 for newer_path in self.convert_file(new_path):
                     yield newer_path
             tf.close()
